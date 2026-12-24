@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<base href="/toa/">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Locked</title>
+<link rel="icon" href="data:,">
+<style>
+#gate{position:fixed;inset:0;display:grid;place-items:center;background:#EDEDEA;color:#141414;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;z-index:99}
+#gate .box{width:min(340px,90vw);box-sizing:border-box;background:#FFF;border:1.5px solid #141414;padding:30px 26px;text-align:center}
+#gate p{margin:0;color:#5A5A55;font-size:14px}
+#gate form{display:flex;flex-direction:column;gap:10px;margin-top:18px}
+#gate input{padding:12px 14px;border:1.5px solid #141414;border-radius:0;background:#FFF;color:#141414;font-size:16px;outline:none;text-align:center;letter-spacing:1px}
+#gate input:focus{outline:3px solid #8A8A85;outline-offset:2px}
+#gate button{padding:12px;border:0;border-radius:0;background:#141414;color:#FFF;font-size:15px;cursor:pointer}
+#gate button:disabled{background:#5A5A55;cursor:default}
+#gate .err{color:#141414;font-weight:700;min-height:1.3em;margin-top:12px}
+#gate [hidden]{display:none}
+</style>
+</head>
+<body>
+<section id="gate">
+  <div id="wait"><p>Opening...</p></div>
+  <div id="ask" class="box" hidden>
+    <p>Type the key. You only do this once on this browser.</p>
+    <form id="gateform"><input id="keyin" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="the key" aria-label="Key"><button id="go">Unlock</button></form>
+    <p id="gateerr" class="err" aria-live="polite"></p>
+  </div>
+</section>
+<script>
+// Everything is locked (a/N.bin). This page unlocks it with the key typed once and kept in this browser.
+(() => {
+  "use strict";
+  const KEPT = "toa-key", ROUNDS = 600000;
+  const $ = id => document.getElementById(id), te = new TextEncoder(), td = new TextDecoder();
+  const plainFetch = window.fetch.bind(window);
+  // "no-cache": asks whether the kept copy is still the newest, so an old one is never used.
+  async function get(name) {
+    const r = await plainFetch("a/" + name + ".bin", { cache: "no-cache" });
+    if (!r.ok) throw new Error(String(r.status));
+    return new Uint8Array(await r.arrayBuffer());
+  }
+  async function keyFrom(text, salt) {
+    const base = await crypto.subtle.importKey("raw", te.encode(text), "PBKDF2", false, ["deriveKey"]);
+    return crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: ROUNDS }, base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+  }
+  async function unlock(bytes, key, packed) {
+    let plain;
+    try { plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.subarray(0, 12) }, key, bytes.subarray(12)); }
+    catch (e) { throw new Error("wrong key"); }
+    return packed ? new Response(new Blob([plain]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer() : plain;
+  }
+
+  let first = get(0);
+  first.catch(() => {});
+  let key, files, salt;
+
+  /** A file of the app by its path. */
+  async function file(path) {
+    const [n, , packed] = files[path];
+    try { return await unlock(await get(n), key, packed); } catch (e) {
+      // A newer version went online while this one was open: start with that one.
+      const now = await get(0);
+      if (now.subarray(0, 16).some((v, i) => v !== salt[i])) { location.reload(); return new Promise(() => {}); }
+      throw e;
+    }
+  }
+  function answerFetches() {
+    const root = new URL(".", document.baseURI).href;
+    window.fetch = (what, how) => {
+      const url = new URL(what instanceof Request ? what.url : String(what), document.baseURI);
+      const path = url.href.startsWith(root) ? decodeURIComponent(url.pathname.slice(new URL(root).pathname.length)) : null;
+      if (path === null || !Object.hasOwn(files, path)) return plainFetch(what, how);
+      return file(path).then(b => new Response(b, { status: 200, headers: { "Content-Type": files[path][1], "Content-Length": String(b.byteLength) } }));
+    };
+  }
+
+  async function open(text) {
+    if (!first) first = get(0);
+    let head;
+    try { head = await first; } catch (e) { first = null; throw e; }
+    salt = head.slice(0, 16);
+    key = await keyFrom(text, salt);
+    first = null;   // a second try asks for the newest again
+    const page = JSON.parse(td.decode(await unlock(head.subarray(16), key, true)));   // a wrong key stops here
+    files = page.files;
+    try { localStorage.setItem(KEPT, text); } catch (e) { /* private mode: it asks again next time */ }
+    const main = URL.createObjectURL(new Blob([await file("main.dart.js")], { type: "text/javascript" }));
+    answerFetches();
+    document.title = page.title;
+    const icon = document.querySelector("link[rel=icon]");
+    document.head.insertAdjacentHTML("beforeend", page.head);
+    icon.remove();
+    document.body.insertAdjacentHTML("afterbegin", page.body);
+    $("gate").remove();
+    const s = document.createElement("script");
+    s.textContent = page.script.replace(page.main, () => '"mainJsPath":' + JSON.stringify(main));
+    document.body.appendChild(s);
+  }
+
+  function ask(msg) {
+    $("wait").hidden = true;
+    $("ask").hidden = false;
+    $("gateerr").textContent = msg || "";
+    $("keyin").focus();
+  }
+  const said = e => e.message === "wrong key" ? "That's not the key." : "Couldn't load it. Check the internet and try again.";
+  let busy = false;
+  $("gateform").addEventListener("submit", async e => {
+    e.preventDefault();
+    // Phones write a capital first, and a space or a long dash where a "-" belongs.
+    const text = $("keyin").value.trim().toLowerCase().replace(/[\s\u2010-\u2015-]+/g, "-");
+    if (!text || busy) return;
+    busy = true;
+    $("go").disabled = true;
+    $("go").textContent = "Opening...";
+    $("gateerr").textContent = "";
+    try { await open(text); } catch (err) { console.info(err.message); $("go").textContent = "Unlock"; ask(said(err)); }
+    finally { busy = false; if ($("go")) $("go").disabled = false; }
+  });
+  if (!window.crypto?.subtle || !window.DecompressionStream) return ask("This browser is too old for this page.");
+  let kept = null;
+  try { kept = localStorage.getItem(KEPT); } catch (e) { kept = null; }
+  if (!kept) ask();
+  else open(kept).catch(err => {
+    if (err.message !== "wrong key") return ask(said(err));
+    try { localStorage.removeItem(KEPT); } catch (e) { /* nothing kept */ }
+    ask("The key changed: type the new one.");
+  });
+})();
+</script>
+</body>
+</html>
